@@ -1,9 +1,15 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "bonyblog-frontend-relay",
+  "name": "worker-cf",
   "main": "_worker.js",
   "compatibility_date": "2026-11-30",
-  "vars": {
-    "BACKEND_URL": "https://chrisatt.alwaysdata.net"
+
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
   },
+
+  "vars": {
+    "BACKEND_URL": "https://backend.example.com"
+  }
 }
