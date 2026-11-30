@@ -2,5 +2,8 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "bonyblog-frontend-relay",
   "main": "_worker.js",
-  "compatibility_date": "2026-11-30"
+  "compatibility_date": "2026-11-30",
+  "vars": {
+    "BACKEND_URL": "https://chrisatt.alwaysdata.net"
+  },
 }
