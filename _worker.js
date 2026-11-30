@@ -17,6 +17,9 @@ const HOP_BY_HOP = new Set([
   "host",
 ]);
 
+const FETCH_TIMEOUT_MS = 30_000;
+const WS_CLOSE_INTERNAL = 1011;
+
 function getConfig(env) {
   const backend = String(env.BACKEND_URL || "").replace(/\/+$/, "");
   const token = String(env.FRONTEND_SHARED_TOKEN || "").trim();
@@ -46,9 +49,11 @@ function forwardedHeaders(request, token, websocket = false) {
     if (HOP_BY_HOP.has(lower) || lower === "x-frontend-token") {
       headers.delete(name);
     }
-    // The Worker creates a fresh upstream WebSocket handshake. Only the
-    // requested subprotocol is meaningful to the upstream application.
-    if (websocket && lower.startsWith("sec-websocket-") && lower !== "sec-websocket-protocol") {
+    if (
+      websocket &&
+      lower.startsWith("sec-websocket-") &&
+      lower !== "sec-websocket-protocol"
+    ) {
       headers.delete(name);
     }
   }
@@ -58,33 +63,64 @@ function forwardedHeaders(request, token, websocket = false) {
     const prior = request.headers.get("X-Forwarded-For");
     headers.set("X-Forwarded-For", prior ? `${prior}, ${clientIp}` : clientIp);
   }
-  headers.set("X-Forwarded-Proto", new URL(request.url).protocol.replace(":", ""));
+  headers.set(
+    "X-Forwarded-Proto",
+    new URL(request.url).protocol.replace(":", "")
+  );
   return headers;
 }
 
 function errorResponse(message, status = 502) {
   return new Response(message, {
     status,
-    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+    },
   });
 }
 
-async function websocketRelay(request, env, config) {
+async function fetchWithTimeout(url, init, timeoutMs = FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function safeClose(ws, code, reason) {
+  try {
+    // 0 = CONNECTING, 1 = OPEN, 2 = CLOSING, 3 = CLOSED
+    if (ws.readyState === 0 || ws.readyState === 1) {
+      ws.close(code, reason || "");
+    }
+  } catch (_) {
+    /* never throw from cleanup */
+  }
+}
+
+async function websocketRelay(request, config) {
   const headers = forwardedHeaders(request, config.token, true);
   headers.set("Upgrade", "websocket");
 
   let upstreamResponse;
   try {
-    upstreamResponse = await fetch(targetUrl(request, config.backend), {
-      method: "GET",
-      headers,
-    });
-  } catch (_error) {
+    upstreamResponse = await fetchWithTimeout(
+      targetUrl(request, config.backend),
+      { method: "GET", headers }
+    );
+  } catch (error) {
+    console.error("Upstream WebSocket fetch failed:", error);
     return errorResponse("Backend WebSocket unavailable.");
   }
 
   if (upstreamResponse.status !== 101 || !upstreamResponse.webSocket) {
-    // Do not expose backend response details or credentials to the caller.
+    // Drain the body to release resources, then reply generically.
+    try {
+      if (upstreamResponse.body) await upstreamResponse.body.cancel();
+    } catch (_) {}
     return errorResponse("Backend did not accept the WebSocket connection.");
   }
 
@@ -93,22 +129,45 @@ async function websocketRelay(request, env, config) {
   const client = pair[0];
   const workerSocket = pair[1];
 
-  workerSocket.accept();
-  upstream.accept();
+  try {
+    workerSocket.accept();
+    upstream.accept();
+  } catch (error) {
+    console.error("WebSocket accept failed:", error);
+    safeClose(workerSocket, WS_CLOSE_INTERNAL, "Accept failed");
+    safeClose(upstream, WS_CLOSE_INTERNAL, "Accept failed");
+    return errorResponse("WebSocket accept failed.");
+  }
+
+  let closed = false;
 
   const relay = (source, destination) => {
     source.addEventListener("message", (event) => {
+      if (closed) return;
       try {
         destination.send(event.data);
-      } catch (_error) {
-        try { destination.close(1011, "Relay error"); } catch (_) {}
+      } catch (error) {
+        console.error("WebSocket relay send failed:", error);
+        closed = true;
+        safeClose(destination, WS_CLOSE_INTERNAL, "Relay error");
+        safeClose(source, WS_CLOSE_INTERNAL, "Relay error");
       }
     });
+
     source.addEventListener("close", (event) => {
-      try { destination.close(event.code || 1000, event.reason || ""); } catch (_) {}
+      if (closed) return;
+      closed = true;
+      const code = event.code || 1000;
+      // Sanitize the reason to avoid RangeError (>123 bytes) from close()
+      const reason = String(event.reason || "").slice(0, 123);
+      safeClose(destination, code, reason);
     });
-    source.addEventListener("error", () => {
-      try { destination.close(1011, "WebSocket error"); } catch (_) {}
+
+    source.addEventListener("error", (event) => {
+      if (closed) return;
+      closed = true;
+      console.error("WebSocket error event:", event);
+      safeClose(destination, WS_CLOSE_INTERNAL, "WebSocket error");
     });
   };
 
@@ -117,8 +176,23 @@ async function websocketRelay(request, env, config) {
 
   const responseHeaders = new Headers();
   const selectedProtocol = upstreamResponse.headers.get("Sec-WebSocket-Protocol");
-  if (selectedProtocol) responseHeaders.set("Sec-WebSocket-Protocol", selectedProtocol);
-  return new Response(null, { status: 101, webSocket: client, headers: responseHeaders });
+  if (selectedProtocol) {
+    responseHeaders.set("Sec-WebSocket-Protocol", selectedProtocol);
+  }
+
+  try {
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      headers: responseHeaders,
+    });
+  } catch (error) {
+    console.error("WebSocket response creation failed:", error);
+    closed = true;
+    safeClose(client, WS_CLOSE_INTERNAL, "Handshake failed");
+    safeClose(upstream, WS_CLOSE_INTERNAL, "Handshake failed");
+    return errorResponse("WebSocket handshake failed.");
+  }
 }
 
 async function httpRelay(request, config) {
@@ -133,8 +207,9 @@ async function httpRelay(request, config) {
 
   let upstream;
   try {
-    upstream = await fetch(targetUrl(request, config.backend), init);
-  } catch (_error) {
+    upstream = await fetchWithTimeout(targetUrl(request, config.backend), init);
+  } catch (error) {
+    console.error("Upstream HTTP fetch failed:", error);
     return errorResponse("Backend HTTP unavailable.");
   }
 
@@ -143,6 +218,7 @@ async function httpRelay(request, config) {
     if (HOP_BY_HOP.has(name.toLowerCase())) responseHeaders.delete(name);
   }
   responseHeaders.delete("set-cookie2");
+
   return new Response(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
@@ -151,25 +227,46 @@ async function httpRelay(request, config) {
 }
 
 export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    if (url.pathname === "/_frontend_health" && request.method === "GET") {
-      return Response.json({ ok: true, service: "bonyblog-frontend-relay" }, {
-        headers: { "cache-control": "no-store" },
-      });
-    }
-
-    let config;
+  async fetch(request, env, _ctx) {
+    // Top-level try/catch: absolutely prevent 1101 from escaping.
     try {
-      config = getConfig(env);
-    } catch (error) {
-      // Configuration errors are intentionally generic in public responses.
-      return errorResponse("Frontend relay is not configured.", 500);
-    }
+      let url;
+      try {
+        url = new URL(request.url);
+      } catch (_) {
+        return errorResponse("Invalid request URL.", 400);
+      }
 
-    if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket") {
-      return websocketRelay(request, env, config);
+      if (url.pathname === "/_frontend_health" && request.method === "GET") {
+        return new Response(
+          JSON.stringify({ ok: true, service: "bonyblog-frontend-relay" }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          }
+        );
+      }
+
+      let config;
+      try {
+        config = getConfig(env);
+      } catch (error) {
+        console.error("Relay configuration error:", error.message);
+        return errorResponse("Frontend relay is not configured.", 500);
+      }
+
+      const upgrade = (request.headers.get("Upgrade") || "").toLowerCase();
+      if (upgrade === "websocket") {
+        return await websocketRelay(request, config);
+      }
+      return await httpRelay(request, config);
+    } catch (error) {
+      // Last-resort guard. Any uncaught error becomes a clean 500 instead of 1101.
+      console.error("Unhandled relay error:", error);
+      return errorResponse("Relay internal error.", 500);
     }
-    return httpRelay(request, config);
   },
 };
